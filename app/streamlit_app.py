@@ -202,6 +202,14 @@ def load_data():
         clf_metrics = json.load(f)
     return df_panel, df_test, df_clim, districts_meta, shap_cache, df_metrics, clf_metrics
 
+
+@st.cache_data
+def load_tn_district_boundaries():
+    path = PROJECT_ROOT / "data" / "geospatial" / "tamil_nadu_district_boundaries.geojson"
+    with path.open(encoding="utf-8") as f:
+        return json.load(f)
+
+
 try:
     df_panel, df_test, df_clim, districts_meta, shap_cache, df_metrics, clf_metrics = load_data()
 except Exception as e:
@@ -391,13 +399,22 @@ if user_role == "Disaster Management Official":
                 (df_test["district"] == dname) &
                 (df_test["date"].str.startswith(selected_date))
             ]
-            if not d_sample.empty:
-                r_anom  = d_sample.iloc[0]["target_rain_anomaly"]
-                t_anom  = d_sample.iloc[0]["target_temp_anomaly"]
-                prior30 = d_sample.iloc[0]["rain_lag1"]
-                prior90 = d_sample.iloc[0]["rain_cum_90d"]
-            else:
-                r_anom, t_anom, prior30, prior90 = 0.0, 0.0, 100.0, 300.0
+            if d_sample.empty:
+                map_records.append({
+                    "district": dname,
+                    "lat": dinfo["latitude"], "lon": dinfo["longitude"],
+                    "drought_score": np.nan,
+                    "flood_score": np.nan,
+                    "overall_score": np.nan,
+                    "category": None,
+                    "dominant_hazard": None,
+                })
+                continue
+
+            r_anom  = d_sample.iloc[0]["target_rain_anomaly"]
+            t_anom  = d_sample.iloc[0]["target_temp_anomaly"]
+            prior30 = d_sample.iloc[0]["rain_lag1"]
+            prior90 = d_sample.iloc[0]["rain_cum_90d"]
 
             d_risk = assess_district_hazards(dname, r_anom, t_anom, prior30, prior90)
             map_records.append({
@@ -411,23 +428,62 @@ if user_role == "Disaster Management Official":
             })
         df_map = pd.DataFrame(map_records)
 
-        color_map   = {"Low": "#10B981", "Moderate": "#F59E0B", "High": "#F97316", "Severe": "#EF4444"}
-        scatter_fn  = getattr(px, "scatter_map", getattr(px, "scatter_mapbox", None))
-        map_style_arg = {"map_style": "carto-darkmatter"} if hasattr(px, "scatter_map") else {"mapbox_style": "carto-darkmatter"}
+        tn_boundaries = load_tn_district_boundaries()
+        all_districts = pd.DataFrame({
+            "district": [feature["properties"]["district"] for feature in tn_boundaries["features"]]
+        })
+        df_choropleth = all_districts.merge(
+            df_map.drop(columns=["lat", "lon"]),
+            on="district",
+            how="left",
+        )
+        df_choropleth["risk_category"] = df_choropleth["category"].fillna("No model data")
 
-        fig_map = scatter_fn(
-            df_map, lat="lat", lon="lon", color="category",
-            color_discrete_map=color_map, size="overall_score", size_max=22,
+        color_map = {
+            "Low": "#10B981",
+            "Moderate": "#F59E0B",
+            "High": "#F97316",
+            "Severe": "#EF4444",
+            "No model data": "#475569",
+        }
+        category_order = ["Low", "Moderate", "High", "Severe", "No model data"]
+        choropleth_fn = getattr(px, "choropleth_map", None)
+        map_style_arg = {"map_style": "carto-darkmatter"}
+        if choropleth_fn is None:
+            choropleth_fn = px.choropleth_mapbox
+            map_style_arg = {"mapbox_style": "carto-darkmatter"}
+
+        fig_map = choropleth_fn(
+            df_choropleth,
+            geojson=tn_boundaries,
+            locations="district",
+            featureidkey="properties.district",
+            color="risk_category",
+            color_discrete_map=color_map,
+            category_orders={"risk_category": category_order},
             hover_name="district",
-            hover_data={"overall_score": ":.3f", "dominant_hazard": True, "lat": False, "lon": False},
-            zoom=6.3, center={"lat": 10.95, "lon": 78.45},
-            title=f"Multi-Hazard Risk Map ({selected_date})", **map_style_arg
+            hover_data={
+                "overall_score": ":.3f",
+                "drought_score": ":.3f",
+                "flood_score": ":.3f",
+                "dominant_hazard": True,
+            },
+            center={"lat": 10.95, "lon": 78.45},
+            zoom=5.7,
+            opacity=0.78,
+            title=f"District Multi-Hazard Risk Map ({selected_date})",
+            **map_style_arg
         )
         fig_map.update_layout(
             template="plotly_dark", paper_bgcolor="rgba(15,23,42,0.6)",
-            plot_bgcolor="rgba(15,23,42,0.6)", margin={"r":0,"t":40,"l":0,"b":0}, height=450
+            plot_bgcolor="rgba(15,23,42,0.6)", margin={"r":0,"t":40,"l":0,"b":0},
+            height=450, legend_title_text="Risk level"
         )
         st.plotly_chart(fig_map, use_container_width=True)
+        st.caption(
+            "Districts shown in slate have no model data for this date. "
+            "Boundary source: geoBoundaries/Pathways Data Pvt. Ltd. (2021), ODbL 1.0."
+        )
 
     with col_hazards:
         st.markdown(f"#### Multi-Hazard Risk Scoring for **{selected_district}**")
